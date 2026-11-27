@@ -4,7 +4,7 @@ use futures::{
     stream::{SplitSink, SplitStream},
 };
 
-use lockin_proto::message::Message;
+use lockin_proto::message::Envelope;
 use std::sync::{Mutex, atomic::AtomicU64};
 use std::{collections::HashMap, sync::Arc};
 use tokio::net::{TcpListener, TcpStream};
@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use tokio_util::codec::Framed;
 use tracing::{debug, error, warn};
 
-use crate::codec::Codec;
+use lockin_proto::codec::Codec;
 
 pub type ConnectionId = u64;
 
@@ -21,14 +21,14 @@ pub type ConnectionId = u64;
 #[derive(Debug)]
 pub struct NetToServer {
     pub conn_id: ConnectionId,
-    pub msg: Message,
+    pub msg: Envelope,
 }
 
 /// Server → Net (outbound to a specific client socket)
 #[derive(Debug)]
 pub struct ServerToNet {
     pub conn_id: ConnectionId,
-    pub msg: Message,
+    pub msg: Envelope,
 }
 
 pub struct NetworkManager {
@@ -39,7 +39,7 @@ pub struct NetworkManager {
 }
 
 struct ConnectionRegistry {
-    writer_txs: Arc<Mutex<HashMap<ConnectionId, mpsc::Sender<Message>>>>,
+    writer_txs: Arc<Mutex<HashMap<ConnectionId, mpsc::Sender<Envelope>>>>,
 }
 
 impl ConnectionRegistry {
@@ -49,13 +49,13 @@ impl ConnectionRegistry {
         }
     }
 
-    async fn register(&self, id: ConnectionId) -> mpsc::Receiver<Message> {
-        let (tx, rx) = mpsc::channel::<Message>(32);
+    async fn register(&self, id: ConnectionId) -> mpsc::Receiver<Envelope> {
+        let (tx, rx) = mpsc::channel::<Envelope>(32);
         self.writer_txs.lock().unwrap().insert(id, tx);
         rx
     }
 
-    async fn send(&self, id: &ConnectionId, msg: Message) -> anyhow::Result<()> {
+    async fn send(&self, id: &ConnectionId, msg: Envelope) -> anyhow::Result<()> {
         let tx = self.writer_txs.lock().unwrap().get(id).cloned();
         let Some(tx) = tx else {
             anyhow::bail!("writer channel not available for id: {:?}", id);
@@ -134,7 +134,7 @@ impl NetworkManager {
         &self,
         framed: Framed<TcpStream, Codec>,
         id: ConnectionId,
-        rx: Receiver<Message>,
+        rx: Receiver<Envelope>,
     ) -> (JoinHandle<Result<()>>, JoinHandle<Result<()>>) {
         let (sink, stream) = framed.split();
         let to_server = self.to_server.clone();
@@ -176,8 +176,8 @@ async fn read_conn(
 }
 
 async fn write_conn(
-    mut sink: SplitSink<Framed<TcpStream, Codec>, Message>,
-    mut msg_rx: Receiver<Message>,
+    mut sink: SplitSink<Framed<TcpStream, Codec>, Envelope>,
+    mut msg_rx: Receiver<Envelope>,
 ) -> anyhow::Result<()> {
     while let Some(msg) = msg_rx.recv().await {
         sink.send(msg)

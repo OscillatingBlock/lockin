@@ -1,5 +1,5 @@
+use crate::message::Envelope;
 use bytes::{Buf, BufMut, BytesMut};
-use lockin_proto::message::Message;
 use tokio::io;
 use tokio_util::codec::{Decoder, Encoder};
 
@@ -12,9 +12,9 @@ impl Codec {
     }
 }
 
-impl Encoder<Message> for Codec {
+impl Encoder<Envelope> for Codec {
     type Error = io::Error;
-    fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<(), Self::Error> {
+    fn encode(&mut self, item: Envelope, dst: &mut BytesMut) -> Result<(), Self::Error> {
         let payload =
             serde_json::to_vec(&item).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -25,7 +25,7 @@ impl Encoder<Message> for Codec {
 }
 
 impl Decoder for Codec {
-    type Item = Message;
+    type Item = Envelope;
     type Error = io::Error;
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         // 4 byte length header
@@ -47,7 +47,7 @@ impl Decoder for Codec {
         //skip header
         frame.advance(4);
 
-        let msg: Message = serde_json::from_slice(&frame)
+        let msg: Envelope = serde_json::from_slice(&frame)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         Ok(Some(msg))

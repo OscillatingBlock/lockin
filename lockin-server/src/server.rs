@@ -5,8 +5,8 @@ use lockin_core::{
     command::CommandResponse, node::NodeId, session::SessionId, state_machine::LockinStateMachine,
 };
 use lockin_proto::message::{
-    ErrorCode, LockinRequest, LockinResponse, Message, NamespaceReadRequest, NamespaceRequest,
-    NamespaceResponse, NamespaceWriteRequest, SessionRequest, SessionResponse,
+    Envelope, ErrorCode, LockinRequest, LockinResponse, Message, MessageId, NamespaceReadRequest,
+    NamespaceRequest, NamespaceResponse, NamespaceWriteRequest, SessionRequest, SessionResponse,
 };
 use mini_raft::server::RaftNode;
 use std::{
@@ -78,7 +78,9 @@ impl LockinServer {
         Ok(())
     }
 
-    async fn handle_msg(&self, msg: Message, id: ConnectionId) -> anyhow::Result<()> {
+    async fn handle_msg(&self, env: Envelope, id: ConnectionId) -> anyhow::Result<()> {
+        let msg = &env.msg;
+        let msg_id = &env.id;
         let Message::Request(request) = msg else {
             warn!("server got response message instead of request");
             anyhow::bail!("server got response message instead of request");
@@ -87,26 +89,26 @@ impl LockinServer {
         match request {
             LockinRequest::Namespace(ns_req) => match ns_req {
                 NamespaceRequest::Write(write_req) => self
-                    .write_namespace(id, write_req)
+                    .write_namespace(id, write_req.clone(), msg_id.clone())
                     .await
                     .context("failed to handle namespace write request"),
                 NamespaceRequest::Read(ns_read_req) => self
-                    .read_namespace(id, ns_read_req)
+                    .read_namespace(id, ns_read_req.clone(), msg_id.clone())
                     .await
                     .context("failed to handle namespace read request"),
             },
 
             LockinRequest::Session(sess) => match sess {
                 SessionRequest::Create => self
-                    .create_session(id)
+                    .create_session(id, msg_id.clone())
                     .await
                     .context("failed to create session"),
                 SessionRequest::KeepAlive { session_id } => self
-                    .keep_alive(id, session_id)
+                    .keep_alive(id, session_id.clone(), msg_id.clone())
                     .await
                     .context("failed to handle keep alive request"),
                 SessionRequest::Close { session_id } => self
-                    .close_session(id, session_id)
+                    .close_session(id, session_id.clone(), msg_id.clone())
                     .await
                     .context("failed to close session"),
             },
@@ -118,6 +120,7 @@ impl LockinServer {
         &self,
         conn_id: ConnectionId,
         write_req: NamespaceWriteRequest,
+        id: MessageId,
     ) -> anyhow::Result<()> {
         let ns_response = self.try_namespace_write(write_req).await;
 
@@ -133,7 +136,10 @@ impl LockinServer {
         };
 
         self.to_net
-            .send(ServerToNet { conn_id, msg })
+            .send(ServerToNet {
+                conn_id,
+                msg: Envelope { msg: msg, id: id },
+            })
             .await
             .context("failed to send response to client")
     }
@@ -167,8 +173,9 @@ impl LockinServer {
 
     async fn read_namespace(
         &self,
-        id: ConnectionId,
+        conn_id: ConnectionId,
         read_req: NamespaceReadRequest,
+        msg_id: MessageId,
     ) -> anyhow::Result<()> {
         let response_result = self.try_namespace_read(read_req).await;
         let msg = match response_result {
@@ -180,8 +187,8 @@ impl LockinServer {
         };
         self.to_net
             .send(ServerToNet {
-                conn_id: id,
-                msg: msg,
+                conn_id: conn_id,
+                msg: Envelope { msg, id: msg_id },
             })
             .await
             .context("failed to send response to client")
@@ -203,7 +210,7 @@ impl LockinServer {
         Ok(namespace_response_from_query(bytes, metadata))
     }
 
-    async fn create_session(&self, conn_id: ConnectionId) -> anyhow::Result<()> {
+    async fn create_session(&self, conn_id: ConnectionId, msg_id: MessageId) -> anyhow::Result<()> {
         let msg = match self.try_create_session().await {
             Ok(sess_res) => Message::Response(LockinResponse::Session(sess_res)),
             Err(e) => match self.raft_node.is_leader() {
@@ -215,7 +222,10 @@ impl LockinServer {
             },
         };
         self.to_net
-            .send(ServerToNet { conn_id, msg })
+            .send(ServerToNet {
+                conn_id,
+                msg: Envelope { msg, id: msg_id },
+            })
             .await
             .context("failed to send response to client")
     }
@@ -249,7 +259,12 @@ impl LockinServer {
         }
     }
 
-    async fn keep_alive(&self, conn_id: ConnectionId, session_id: u64) -> anyhow::Result<()> {
+    async fn keep_alive(
+        &self,
+        conn_id: ConnectionId,
+        session_id: u64,
+        msg_id: MessageId,
+    ) -> anyhow::Result<()> {
         let msg = match self.try_keep_alive(SessionId::from_u64(session_id)).await {
             Ok(msg) => Message::Response(LockinResponse::Session(msg)),
             Err(e) => {
@@ -264,7 +279,10 @@ impl LockinServer {
             }
         };
         self.to_net
-            .send(ServerToNet { conn_id, msg })
+            .send(ServerToNet {
+                conn_id,
+                msg: Envelope { msg, id: msg_id },
+            })
             .await
             .context("failed to send response to client")
     }
@@ -327,7 +345,12 @@ impl LockinServer {
         }
     }
 
-    async fn close_session(&self, conn_id: ConnectionId, session_id: u64) -> anyhow::Result<()> {
+    async fn close_session(
+        &self,
+        conn_id: ConnectionId,
+        session_id: u64,
+        msg_id: MessageId,
+    ) -> anyhow::Result<()> {
         let response = self
             .try_close_session(SessionId::from_u64(session_id))
             .await;
@@ -346,7 +369,10 @@ impl LockinServer {
         };
 
         self.to_net
-            .send(ServerToNet { conn_id, msg })
+            .send(ServerToNet {
+                conn_id,
+                msg: Envelope { msg, id: msg_id },
+            })
             .await
             .context("failed to send response to client")
     }
@@ -653,11 +679,14 @@ mod tests {
             path: String::from("/file"),
             create: true,
         };
-        server.write_namespace(1, open_req).await.unwrap();
+        server
+            .write_namespace(1, open_req, MessageId::from_u64(1))
+            .await
+            .unwrap();
 
         let server_to_net = rx.recv().await.unwrap();
         assert_eq!(server_to_net.conn_id, 1);
-        let Message::Response(response) = &server_to_net.msg else {
+        let Message::Response(response) = &server_to_net.msg.msg else {
             panic!("expected response");
         };
         let LockinResponse::Namespace(ns_response) = response else {
@@ -683,11 +712,14 @@ mod tests {
             path: String::from("/file"),
             create: true,
         };
-        server.write_namespace(1, open_req).await.unwrap();
+        server
+            .write_namespace(1, open_req, MessageId::from_u64(1))
+            .await
+            .unwrap();
 
         let server_to_net = rx.recv().await.unwrap();
         assert_eq!(server_to_net.conn_id, 1);
-        let Message::Response(response) = &server_to_net.msg else {
+        let Message::Response(response) = &server_to_net.msg.msg else {
             panic!("expected response");
         };
         let LockinResponse::NotLeader { leader_hint: _ } = response else {
@@ -702,10 +734,13 @@ mod tests {
         write_file(&server, 1, 0, Bytes::from_static(b"data")).await;
 
         let read_req = NamespaceReadRequest::GetContents { id: 1 };
-        server.read_namespace(1, read_req).await.unwrap();
+        server
+            .read_namespace(1, read_req, MessageId::from_u64(0))
+            .await
+            .unwrap();
 
         let server_msg = rx.recv().await.unwrap();
-        let Message::Response(response) = &server_msg.msg else {
+        let Message::Response(response) = &server_msg.msg.msg else {
             panic!("expected response");
         };
         let LockinResponse::Namespace(ns_response) = response else {
@@ -919,7 +954,10 @@ mod tests {
     async fn test_create_session_sends_ok() {
         let (server, mut rx) = init_test(true);
 
-        server.create_session(1).await.unwrap();
+        server
+            .create_session(1, MessageId::from_u64(1))
+            .await
+            .unwrap();
         let Some(ServerToNet { conn_id, msg }) = rx.recv().await else {
             panic!("expected server_to_net type response")
         };
@@ -928,7 +966,7 @@ mod tests {
         let Message::Response(LockinResponse::Session(SessionResponse::CreateOk {
             session_id,
             lease_timeout_ms,
-        })) = msg
+        })) = msg.msg
         else {
             panic!("expected CreateOk type")
         };
@@ -940,13 +978,16 @@ mod tests {
     async fn test_create_session_sends_not_leader() {
         let (server, mut rx) = init_test(false);
 
-        server.create_session(1).await.unwrap();
+        server
+            .create_session(1, MessageId::from_u64(1))
+            .await
+            .unwrap();
         let Some(ServerToNet { conn_id, msg }) = rx.recv().await else {
             panic!("expected server_to_net type response")
         };
 
         assert_eq!(conn_id, 1);
-        let Message::Response(LockinResponse::NotLeader { leader_hint: _ }) = msg else {
+        let Message::Response(LockinResponse::NotLeader { leader_hint: _ }) = msg.msg else {
             panic!("expected NotLeader type response")
         };
     }
@@ -956,7 +997,10 @@ mod tests {
         let (server, mut rx) = init_test(true);
 
         let sid = create_session(&server).await;
-        server.keep_alive(1, sid.as_u64()).await.unwrap();
+        server
+            .keep_alive(1, sid.as_u64(), MessageId::from_u64(1))
+            .await
+            .unwrap();
         let Some(ServerToNet { conn_id, msg }) = rx.recv().await else {
             panic!("expected server_to_net type response")
         };
@@ -965,7 +1009,7 @@ mod tests {
         let Message::Response(LockinResponse::Session(SessionResponse::KeepAliveOk {
             session_id,
             lease_timeout_ms,
-        })) = msg
+        })) = msg.msg
         else {
             panic!("expected KeepAliveOk type response")
         };
@@ -979,13 +1023,16 @@ mod tests {
         let (server, mut rx) = init_test(true);
 
         let sid = 9999;
-        server.keep_alive(1, sid).await.unwrap();
+        server
+            .keep_alive(1, sid, MessageId::from_u64(0))
+            .await
+            .unwrap();
         let Some(ServerToNet { conn_id, msg }) = rx.recv().await else {
             panic!("expected server_to_net type response")
         };
 
         assert_eq!(conn_id, 1);
-        let Message::Response(LockinResponse::Session(SessionResponse::KeepAliveExpired)) = msg
+        let Message::Response(LockinResponse::Session(SessionResponse::KeepAliveExpired)) = msg.msg
         else {
             panic!("expected KeepAliveExpired type response")
         };
@@ -997,13 +1044,16 @@ mod tests {
 
         let sid = create_session(&server).await;
 
-        server.close_session(1, sid.as_u64()).await.unwrap();
+        server
+            .close_session(1, sid.as_u64(), MessageId::from_u64(1))
+            .await
+            .unwrap();
         let Some(ServerToNet { conn_id, msg }) = rx.recv().await else {
             panic!("expected server_to_net type response")
         };
 
         assert_eq!(conn_id, 1);
-        let Message::Response(LockinResponse::Session(SessionResponse::ExpireOk)) = msg else {
+        let Message::Response(LockinResponse::Session(SessionResponse::ExpireOk)) = msg.msg else {
             panic!("expected CloseOK type response")
         };
     }

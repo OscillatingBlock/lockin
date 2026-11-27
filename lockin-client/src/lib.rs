@@ -1,3 +1,9 @@
+pub mod client;
+pub mod error;
+pub mod net;
+pub mod session;
+pub mod transport;
+
 pub fn add(left: u64, right: u64) -> u64 {
     left + right
 }

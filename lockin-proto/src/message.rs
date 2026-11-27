@@ -1,6 +1,25 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Envelope {
+    pub msg: Message,
+    pub id: MessageId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageId(u64);
+
+impl MessageId {
+    pub fn from_u64(id: u64) -> Self {
+        Self(id)
+    }
+
+    pub fn as_u64(&self) -> u64 {
+        self.0.clone()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Message {
     Request(LockinRequest),
     Response(LockinResponse),
