@@ -1,0 +1,13 @@
+addresses = [
+  "127.0.0.1:8081",
+  "127.0.0.1:8082",
+  "127.0.0.1:8083",
+]
+max_retries = 5
+
+[session_config]
+grace = "45s"
+margin = "1s"
+retry_delay = "200ms"
+max_create_attempts = 10
+close_timeout = "5s"

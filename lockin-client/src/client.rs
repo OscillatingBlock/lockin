@@ -1,64 +1,82 @@
-use anyhow::Context;
-use config::{Environment, File};
-use lockin_proto::message::Envelope;
-use serde::Deserialize;
-use tokio::sync::mpsc;
+use std::sync::Arc;
 
-use crate::{net::NetManager, session::ClientSession};
+use lockin_proto::message::Envelope;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
+
+use crate::{
+    config::LockinClientConfig,
+    error::ClientError,
+    net::NetManager,
+    session::{SessionManager, SessionState},
+    transport::{Dispatcher, TransportManager},
+};
 
 pub struct LockinClient {
-    net_manager: NetManager,
-    session_manager: ClientSession,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct Config {
-    addresses: Vec<String>,
-}
-
-impl Config {
-    pub fn load(path: &str) -> anyhow::Result<Self> {
-        Self::load_from(&path)
-    }
-
-    pub fn load_from(path: &str) -> anyhow::Result<Self> {
-        // Strip a trailing .toml so both "config" and "config.toml" work.
-        let stem = path.strip_suffix(".toml").unwrap_or(path);
-
-        let config = config::Config::builder()
-            .add_source(
-                File::with_name(stem)
-                    .format(config::FileFormat::Toml)
-                    .required(true),
-            )
-            .build()
-            .context("Failed to build configuration builder")?;
-        let app_config: Config = config
-            .try_deserialize()
-            .context("Failed to deserialize configuration into Config struct")?;
-
-        Ok(app_config)
-    }
+    transport_manager: Arc<TransportManager>,
+    dispatcher: Option<Dispatcher>,
+    net: Option<NetManager>,
+    session_handle: Option<JoinHandle<anyhow::Result<()>>>,
+    server_switch_rx: Option<mpsc::Receiver<()>>,
+    net_handle: Option<JoinHandle<anyhow::Result<()>>>,
+    dispatcher_handle: Option<JoinHandle<()>>,
 }
 
 impl LockinClient {
-    pub fn new(config_path: &str) -> anyhow::Result<Self> {
-        // let session_manager = ClientSession::new();
-        let config = Config::load(config_path).context("failed to create config")?;
-        let net_manager = NetManager::new(config.addresses, 5);
+    pub fn new(config: LockinClientConfig) -> Self {
+        let (to_net, from_transport) = mpsc::channel::<Envelope>(100);
+        let (to_transport, from_net) = mpsc::channel::<Envelope>(100);
+        let (server_switch_tx, server_switch_rx) = mpsc::channel::<()>(100);
 
-        let (to_server, from_client) = mpsc::channel::<Envelope>(100);
-        let (to_client, from_server) = mpsc::channel::<Envelope>(100);
+        let (transport_manager, dispatcher) =
+            TransportManager::new(to_net, from_net, server_switch_tx);
+        let transport_manager = Arc::new(transport_manager);
 
-        tokio::spawn(async move {
-            net_manager.run(from_client, to_client);
-        });
+        let net = NetManager::new(
+            config.addresses,
+            config.max_retries,
+            from_transport,
+            to_transport,
+        );
 
-        // let session_manager = ClientSession::run();
-        unimplemented!()
+        Self {
+            transport_manager: transport_manager.clone(),
+            net: Some(net),
+            dispatcher: Some(dispatcher),
+            session_handle: None,
+            dispatcher_handle: None,
+            net_handle: None,
+            server_switch_rx: Some(server_switch_rx),
+        }
     }
 
-    pub fn connect(config_path: &str) -> Self {
-        unimplemented!()
+    pub async fn connect(&mut self) -> Result<watch::Receiver<SessionState>, ClientError> {
+        let mut dispatcher = self.dispatcher.take().ok_or(ClientError::CreateFailed)?;
+        let mut net = self.net.take().ok_or(ClientError::CreateFailed)?;
+
+        let dispatcher_handle = tokio::spawn(async move {
+            dispatcher.run().await;
+        });
+        self.dispatcher_handle = Some(dispatcher_handle);
+
+        let rx = self
+            .server_switch_rx
+            .take()
+            .ok_or(ClientError::CreateFailed)?;
+        let net_handle = tokio::spawn(async move { net.run(rx).await });
+        self.net_handle = Some(net_handle);
+
+        let mut session_manager = SessionManager::new(self.transport_manager.clone());
+        let watch_rx = session_manager
+            .create_session()
+            .await
+            .map_err(|_e| ClientError::CreateFailed)?;
+
+        let session_handle = tokio::spawn(async move { session_manager.keepalive_session().await });
+        self.session_handle = Some(session_handle);
+
+        Ok(watch_rx)
     }
 }

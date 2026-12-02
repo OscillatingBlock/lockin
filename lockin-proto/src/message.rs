@@ -6,7 +6,7 @@ pub struct Envelope {
     pub id: MessageId,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct MessageId(u64);
 
 impl MessageId {

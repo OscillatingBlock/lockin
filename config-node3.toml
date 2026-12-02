@@ -1,0 +1,16 @@
+[lockin_config]
+client_listener_address = "127.0.0.1:8083"
+
+[raft_config]
+election_timeout = 500
+heartbeat_interval = 200
+address = "127.0.0.1"
+total_nodes = 3
+node_id = 3
+client_listener_address = "127.0.0.1:8083"
+peer_listener_address = "127.0.0.1:9003"
+
+[raft_config.peer_addresses]
+1 = "127.0.0.1:9001"
+2 = "127.0.0.1:9002"
+3 = "127.0.0.1:9003"
