@@ -39,6 +39,7 @@ pub enum TransportError {
     NotLeader { leader_hint: Option<String> },
 }
 
+/// Removes an unfinished request entry from `PendingMap` when dropped unless disarmed.
 struct PendingGuard<'a> {
     pending: &'a PendingMap,
     msg_id: MessageId,
@@ -46,6 +47,7 @@ struct PendingGuard<'a> {
 }
 
 impl<'a> PendingGuard<'a> {
+    /// Registers a response sender for `msg_id` in `pending`.
     fn new(pending: &'a PendingMap, msg_id: MessageId, tx: oneshot::Sender<Envelope>) -> Self {
         let mut guard = pending.lock().unwrap();
         let env_id = msg_id.as_u64();
@@ -63,12 +65,14 @@ impl<'a> PendingGuard<'a> {
         }
     }
 
+    /// Marks the request as handled so dropping does not remove a pending entry.
     fn disarm(mut self) {
         self.active = false;
     }
 }
 
 impl Drop for PendingGuard<'_> {
+    /// Cleans up the pending request if dropped while still active.
     fn drop(&mut self) {
         if !self.active {
             return;
@@ -131,7 +135,6 @@ impl TransportManager {
                         warn!(
                             target: "transport",
                             leader_retries,
-                            max_leader_retries = self.max_leader_retries,
                             ?leader_hint,
                             "max NotLeader retries exceeded"
                         );
@@ -151,48 +154,58 @@ impl TransportManager {
         }
     }
 
-    async fn request_server_switch(
-        &self,
-        leader_hint: Option<String>,
-    ) -> Result<(), TransportError> {
-        match self.server_switch_tx.send(()).await {
-            Ok(_) => Ok(()),
-            Err(e) => Err(TransportError::Disconnected),
-        }
-    }
-
     async fn send_and_await(
         &self,
         req: LockinRequest,
         duration: Duration,
     ) -> Result<LockinResponse, TransportError> {
         let env = self.create_envelope(req);
-        let msg_id = env.id.clone();
-        let env_id = msg_id.as_u64();
-        let timeout_ms = duration.as_millis() as u64;
+        let env_id = env.id.clone();
+        let timeout = duration.as_millis() as u64;
 
         let (tx, rx) = oneshot::channel::<Envelope>();
-        let pending_guard = PendingGuard::new(&self.pending, msg_id.clone(), tx);
+        let pending_guard = PendingGuard::new(&self.pending, env_id.clone(), tx);
 
-        if let Err(e) = self.to_net.send(env).await {
-            error!(
-                target: "transport",
-                msg_id = env_id,
-                error = %e,
-                "failed to send request envelope to network channel"
-            );
-            return Err(TransportError::Disconnected);
-        }
-
-        debug!(
-            target: "transport",
-            msg_id = env_id,
-            timeout_ms,
-            "sent request envelope; awaiting response"
-        );
-
-        let response = self.timeout_or_response(rx, duration, env_id).await?;
+        self.send_envelope(env, timeout).await?;
+        let response = self
+            .wait_for_response(rx, duration, env_id.as_u64())
+            .await?;
         pending_guard.disarm();
+
+        Ok(response)
+    }
+
+    async fn send_envelope(&self, env: Envelope, timeout: u64) -> Result<(), TransportError> {
+        let env_id = env.id.clone();
+        match self.to_net.send(env).await {
+            Ok(_) => {
+                debug!(
+                    target: "transport",
+                    msg_id = env_id.as_u64(),
+                    timeout,
+                    "sent request envelope successfully"
+                );
+                Ok(())
+            }
+            Err(e) => {
+                error!(
+                    target: "transport",
+                    msg_id = env_id.as_u64(),
+                    error = %e,
+                    "failed to send request envelope to network channel"
+                );
+                return Err(TransportError::Disconnected);
+            }
+        }
+    }
+
+    async fn wait_for_response(
+        &self,
+        rx: oneshot::Receiver<Envelope>,
+        duration: Duration,
+        env_id: u64,
+    ) -> Result<LockinResponse, TransportError> {
+        let response = self.timeout_or_response(rx, duration, env_id).await?;
 
         debug!(
             target: "transport",
@@ -202,21 +215,13 @@ impl TransportManager {
         Ok(response)
     }
 
-    fn next_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn create_envelope(&self, req: LockinRequest) -> Envelope {
-        let next_id = self.next_id();
-        debug!(
-            target: "transport",
-            msg_id = next_id,
-            ?req,
-            "created request envelope"
-        );
-        Envelope {
-            id: MessageId::from_u64(next_id),
-            msg: Message::Request(req),
+    async fn request_server_switch(
+        &self,
+        leader_hint: Option<String>,
+    ) -> Result<(), TransportError> {
+        match self.server_switch_tx.send(()).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(TransportError::Disconnected),
         }
     }
 
@@ -284,11 +289,81 @@ impl TransportManager {
         );
         Ok(res)
     }
+
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn create_envelope(&self, req: LockinRequest) -> Envelope {
+        let next_id = self.next_id();
+        debug!(
+            target: "transport",
+            msg_id = next_id,
+            ?req,
+            "created request envelope"
+        );
+        Envelope {
+            id: MessageId::from_u64(next_id),
+            msg: Message::Request(req),
+        }
+    }
 }
 
+/// Reads inbound envelopes from the network and routes them to waiting callers.
 pub struct Dispatcher {
     from_net: mpsc::Receiver<Envelope>,
     pending: PendingMap,
+}
+
+/// Tracks dispatch of a single inbound envelope and warns if dropped before completion.
+struct DispatchGuard<'a> {
+    pending: &'a PendingMap,
+    msg_id: u64,
+    completed: bool,
+}
+
+impl<'a> DispatchGuard<'a> {
+    fn new(pending: &'a PendingMap, msg_id: u64) -> Self {
+        Self {
+            pending,
+            msg_id,
+            completed: false,
+        }
+    }
+
+    /// Removes and returns the waiting response sender for `id`.
+    fn take_sender(&mut self, id: &MessageId) -> Option<oneshot::Sender<Envelope>> {
+        let mut guard = self.pending.lock().unwrap();
+        let removed = guard.remove(id);
+        debug!(
+            target: "transport",
+            msg_id = self.msg_id,
+            found = removed.is_some(),
+            remaining_pending = guard.len(),
+            "dispatcher processed inbound envelope"
+        );
+        removed
+    }
+
+    /// Marks envelope dispatch as complete to suppress the exit warning.
+    fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let remaining = self.pending.lock().unwrap().len();
+        warn!(
+            target: "transport",
+            msg_id = self.msg_id,
+            remaining_pending = remaining,
+            "dispatcher exited envelope handling before completion"
+        );
+    }
 }
 
 impl Dispatcher {
@@ -298,49 +373,47 @@ impl Dispatcher {
 
     pub async fn run(&mut self) {
         info!(target: "transport", "starting response Dispatcher loop");
-        println!("dispatcher running");
 
         while let Some(env) = self.from_net.recv().await {
-            let msg_id = env.id.as_u64();
-            let entry = {
-                let mut guard = self.pending.lock().unwrap();
-                let removed = guard.remove(&env.id);
-                debug!(
-                    target: "transport",
-                    msg_id,
-                    found = removed.is_some(),
-                    remaining_pending = guard.len(),
-                    "dispatcher processed inbound envelope"
-                );
-                removed
-            };
-
-            match entry {
-                Some(tx) => {
-                    if tx.send(env).is_err() {
-                        warn!(
-                            target: "transport",
-                            msg_id,
-                            "received message but caller receiver was already dropped"
-                        );
-                    }
-                }
-                None => {
-                    warn!(
-                        target: "transport",
-                        msg_id,
-                        "received message for unknown or already-timed-out message ID"
-                    );
-                }
-            }
+            self.dispatch_envelope(env);
         }
 
+        self.cleanup_on_shutdown();
+    }
+
+    fn dispatch_envelope(&self, env: Envelope) {
+        let msg_id = env.id.as_u64();
+        let mut guard = DispatchGuard::new(&self.pending, msg_id);
+
+        let Some(tx) = guard.take_sender(&env.id) else {
+            warn!(
+                target: "transport",
+                msg_id,
+                "received message for unknown or already-timed-out message ID"
+            );
+            guard.mark_completed();
+            return;
+        };
+
+        if tx.send(env).is_err() {
+            warn!(
+                target: "transport",
+                msg_id,
+                "received message but caller receiver was already dropped"
+            );
+        }
+
+        guard.mark_completed();
+    }
+
+    fn cleanup_on_shutdown(&self) {
         let dropped_count = {
             let mut guard = self.pending.lock().unwrap();
             let count = guard.len();
             guard.clear();
             count
         };
+
         warn!(
             target: "transport",
             dropped_pending_count = dropped_count,
