@@ -1,8 +1,7 @@
 use anyhow::Result;
 use bytes::Bytes;
-use serde::{Deserialize, Serialize};
+use lockin_proto::error::NamespaceError;
 use std::{collections::BTreeMap, path::Path};
-use thiserror::Error;
 use tracing::{debug, error, info, trace, warn};
 
 const MAX_FILE_SIZE: u64 = 256 * 1024;
@@ -24,42 +23,6 @@ pub struct Namespace {
     /// (you can also walk the tree on every Open if you prefer)
     path_index: BTreeMap<String, NodeId>,
     next_id: u64,
-}
-
-#[derive(Error, Debug, Serialize, Deserialize)]
-pub enum NamespaceError {
-    #[error("Namespace or path not found")]
-    NotFound,
-
-    #[error("Already exists")]
-    AlreadyExists,
-
-    #[error("Path is not a directory")]
-    NotDirectory,
-
-    #[error("Path is not a file")]
-    NotFile,
-
-    #[error("Directory is not empty")]
-    DirectoryNotEmpty,
-
-    #[error("CAS mismatch: expected {expected}, got {current}")]
-    CasMismatch { expected: u64, current: u64 },
-
-    #[error("Payload or file is too large")]
-    TooLarge,
-
-    #[error("Invalid path format")]
-    InvalidPath,
-
-    #[error("cannot delete root")]
-    CannotDeleteRoot,
-
-    #[error("internal server error")]
-    Internal,
-
-    #[error("Not a valid Namespace command")]
-    NotNamespaceCommand,
 }
 
 impl Namespace {
@@ -436,7 +399,7 @@ impl Namespace {
 
         parent_node
             .add_child(child_name.clone(), child_id.clone())
-            .map_err(|_| NamespaceError::Internal)?;
+            .map_err(|_| NamespaceError::Internal(String::from("internal error")))?;
         debug!(
             parent_id = ?parent_id,
             child_id = ?child_id,

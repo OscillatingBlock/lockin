@@ -53,7 +53,13 @@ pub struct Node {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Metadata {
+    //unique id for this node version so deleted-and-recreated file
+    //is not confused with the old one, alternate name can be node_id
     pub instance: u64,
+
+    // Version counter for file data. Goes up each time the file is written,
+    // helping detect changes or prevent conflicting writes.
+    // used during compare and swap updates and check detection.
     pub content_gen: u64,
 }
 

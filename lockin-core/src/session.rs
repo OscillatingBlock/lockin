@@ -1,3 +1,4 @@
+use lockin_proto::error::SessionStoreError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
@@ -6,14 +7,6 @@ use std::time::Instant;
 use thiserror::Error;
 
 use crate::command::{CommandResponse, SessionStoreCommand};
-
-#[derive(Error, Debug, Serialize, Deserialize)]
-pub enum SessionStoreError {
-    #[error("Session not found")]
-    SessionNotFound,
-    #[error("Invalid Session store command")]
-    InvalidCommand,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Ord, PartialOrd, Eq, PartialEq, Hash)]
 pub struct SessionId(u64);

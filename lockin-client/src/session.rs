@@ -1,11 +1,17 @@
-use std::{sync::Arc, time::Duration};
-
-use anyhow::{Context, Result};
-use lockin_proto::message::{LockinRequest, LockinResponse, SessionRequest, SessionResponse};
+use lockin_proto::message::{
+    LockinRequest, LockinResponse, SessionId, SessionRequest, SessionResponse,
+};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::watch;
 use tracing::{debug, error, info, instrument, warn};
 
-use crate::transport::TransportManager;
+use crate::{
+    error::{ClientError, ProtocolError, SessionError},
+    transport::TransportManager,
+};
 
 const DEFAULT_LEASE_TIMEOUT_MS: u64 = 12_000;
 const RETRY_BACKOFF: Duration = Duration::from_secs(1);
@@ -20,29 +26,18 @@ pub enum SessionState {
     Closed,
 }
 
-/// Strongly typed wrapper around a server-assigned session identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionId(u64);
-
-impl SessionId {
-    /// Creates a `SessionId` from a raw `u64`.
-    pub fn from(id: u64) -> Self {
-        Self(id)
-    }
-
-    /// Returns the underlying `u64` identifier.
-    pub fn as_u64(&self) -> u64 {
-        self.0
-    }
-}
-
 /// Manages session creation, lease renewals, grace-period recovery, and state broadcasts.
+#[derive(Clone)]
 pub struct SessionManager {
-    state: SessionState,
-    lease_timeout: Duration,
-    session_id: Option<SessionId>,
+    inner: Arc<Mutex<SessionInner>>,
     transport: Arc<TransportManager>,
     state_tx: watch::Sender<SessionState>,
+}
+
+pub struct SessionInner {
+    pub state: SessionState,
+    pub lease_timeout: Duration,
+    pub session_id: Option<SessionId>,
 }
 
 impl SessionManager {
@@ -56,24 +51,26 @@ impl SessionManager {
             "initializing SessionManager"
         );
         Self {
-            state: SessionState::Connecting,
-            lease_timeout: Duration::from_millis(DEFAULT_LEASE_TIMEOUT_MS),
-            session_id: None,
+            inner: Arc::new(Mutex::new(SessionInner {
+                state: SessionState::Connecting,
+                lease_timeout: Duration::from_millis(DEFAULT_LEASE_TIMEOUT_MS),
+                session_id: None,
+            })),
             transport,
             state_tx,
         }
     }
 
     /// Creates a session on the server and returns a watcher for session state changes.
-    #[instrument(skip(self), fields(state = ?self.state))]
-    pub async fn create_session(&mut self) -> Result<watch::Receiver<SessionState>> {
-        info!(target: "session", "sending create session request to server");
+    #[instrument(skip(self))]
+    pub async fn create_session(&mut self) -> Result<watch::Receiver<SessionState>, ClientError> {
+        info!(target: "session", state = ?self.state(), "sending create session request to server");
         let req = LockinRequest::Session(SessionRequest::Create);
         let response = self
             .transport
             .call(req)
             .await
-            .context("failed to call server for create session request")?;
+            .map_err(ClientError::Transport)?;
 
         debug!(target: "session", "received create session response from server");
         self.handle_create_session_response(response)
@@ -83,7 +80,7 @@ impl SessionManager {
     fn handle_create_session_response(
         &mut self,
         response: LockinResponse,
-    ) -> Result<watch::Receiver<SessionState>> {
+    ) -> Result<watch::Receiver<SessionState>, ClientError> {
         let LockinResponse::Session(SessionResponse::CreateOk {
             session_id,
             lease_timeout_ms,
@@ -94,7 +91,9 @@ impl SessionManager {
                 ?response,
                 "invalid response received for create session request"
             );
-            anyhow::bail!("invalid response received");
+            return Err(ClientError::Protocol(
+                ProtocolError::UnexpectedResponse.into(),
+            ));
         };
 
         let sid = SessionId::from(session_id);
@@ -105,7 +104,7 @@ impl SessionManager {
             target: "session",
             session_id = sid.as_u64(),
             lease_timeout_ms,
-            state = ?self.state,
+            state = ?self.state(),
             "session created and active"
         );
 
@@ -113,14 +112,15 @@ impl SessionManager {
     }
 
     /// Runs the background keepalive loop until the session expires or a fatal error occurs.
-    #[instrument(skip(self), fields(session_id = self.session_id.map(|s| s.as_u64())))]
-    pub async fn keepalive_session(mut self) -> Result<()> {
-        info!(target: "session", "starting keepalive loop");
+    #[instrument(skip(self))]
+    pub async fn keepalive_session(mut self) -> Result<(), ClientError> {
+        info!(target: "session", session_id = ?self.session_id_u64(), "starting keepalive loop");
 
         loop {
-            let duration = self.lease_timeout;
+            let duration = self.lease_timeout();
             debug!(
                 target: "session",
+                session_id = ?self.session_id_u64(),
                 timeout_ms = duration.as_millis() as u64,
                 "waiting for keepalive RPC"
             );
@@ -130,6 +130,7 @@ impl SessionManager {
                 Err(elapsed) => {
                     warn!(
                         target: "session",
+                        session_id = ?self.session_id_u64(),
                         timeout_ms = duration.as_millis() as u64,
                         error = %elapsed,
                         "keepalive RPC timed out; entering JEOPARDY"
@@ -143,7 +144,7 @@ impl SessionManager {
     }
 
     /// Handles a keepalive RPC result during normal operation, backing off on error.
-    async fn handle_keepalive_result(&mut self, response: Result<(SessionId, u64)>) {
+    async fn handle_keepalive_result(&mut self, response: Result<(SessionId, u64), ClientError>) {
         let Ok((session_id, new_lease_ms)) = response else {
             let err = response.unwrap_err();
             warn!(
@@ -162,7 +163,7 @@ impl SessionManager {
             "received valid keepalive response"
         );
         self.update_session_info(new_lease_ms, session_id);
-        if self.state != SessionState::Safe {
+        if self.state() != SessionState::Safe {
             self.set_state(SessionState::Safe);
         }
         // self.process_piggy_backed_response();
@@ -170,19 +171,20 @@ impl SessionManager {
     }
 
     /// Transitions to `Jeopardy` and runs the grace period until recovery or expiration.
-    async fn enter_jeopardy(&mut self) -> Result<()> {
+    async fn enter_jeopardy(&mut self) -> Result<(), ClientError> {
         self.set_state(SessionState::Jeopardy);
         // self.empty_cache();
         // self.disable_cache();
 
         if let Err(err) = self.run_grace_period().await {
+            let current_state = self.state();
             warn!(
                 target: "session",
                 error = %err,
-                state = ?self.state,
+                state = ?current_state,
                 "grace period ended with error"
             );
-            if self.state == SessionState::Expired {
+            if current_state == SessionState::Expired {
                 error!(
                     target: "session",
                     "session expired; exiting keepalive loop"
@@ -195,11 +197,11 @@ impl SessionManager {
     }
 
     /// Sends a single `KeepAlive` RPC for the active session and returns `(SessionId, lease_timeout_ms)`.
-    #[instrument(skip(self), fields(session_id = self.session_id.map(|s| s.as_u64())))]
-    async fn send_keepalive_rpc(&self) -> Result<(SessionId, u64)> {
-        let Some(session_id) = self.session_id else {
+    #[instrument(skip(self))]
+    async fn send_keepalive_rpc(&self) -> Result<(SessionId, u64), ClientError> {
+        let Some(session_id) = self.session_id() else {
             error!(target: "session", "failed to send keepalive RPC: session_id is None");
-            anyhow::bail!("failed to send keepalive rpc, session id not found");
+            return Err(ClientError::Session(SessionError::SessionNotFound));
         };
 
         let sid_val = session_id.as_u64();
@@ -221,7 +223,7 @@ impl SessionManager {
                     "failed to call server for keepalive request"
                 );
             })
-            .context("failed to call server for keepalive request")?;
+            .map_err(ClientError::Transport)?;
 
         let LockinResponse::Session(SessionResponse::KeepAliveOk {
             session_id,
@@ -234,7 +236,7 @@ impl SessionManager {
                 ?response,
                 "invalid response received for keepalive RPC"
             );
-            anyhow::bail!("invalid response received");
+            return Err(ClientError::Protocol(ProtocolError::UnexpectedResponse));
         };
 
         debug!(
@@ -247,11 +249,12 @@ impl SessionManager {
     }
 
     /// Waits for a successful keepalive during the grace period, or expires the session on timeout.
-    #[instrument(skip(self), fields(session_id = self.session_id.map(|s| s.as_u64())))]
-    async fn run_grace_period(&mut self) -> Result<()> {
-        let duration = self.lease_timeout;
+    #[instrument(skip(self))]
+    async fn run_grace_period(&mut self) -> Result<(), ClientError> {
+        let duration = self.lease_timeout();
         info!(
             target: "session",
+            session_id = ?self.session_id_u64(),
             grace_period_ms = duration.as_millis() as u64,
             "starting grace period for session recovery"
         );
@@ -265,7 +268,7 @@ impl SessionManager {
                     target: "session",
                     session_id = session_id.as_u64(),
                     lease_timeout_ms,
-                    state = ?self.state,
+                    state = ?self.state(),
                     "received keepalive during grace period; session recovered to SAFE"
                 );
                 Ok(())
@@ -275,7 +278,7 @@ impl SessionManager {
                     target: "session",
                     "received invalid or failed keepalive response during grace period"
                 );
-                anyhow::bail!("received invalid response")
+                Err(ClientError::Protocol(ProtocolError::UnexpectedResponse))
             }
             Err(elapsed) => {
                 warn!(
@@ -287,32 +290,43 @@ impl SessionManager {
                 self.set_state(SessionState::Expired);
                 // self.invalidate_locks();
                 // self.invalidate_handles();
-                anyhow::bail!("session expired")
+                Err(ClientError::Session(SessionError::SessionExpired))
             }
         }
     }
 
-    /// Updates the active session ID and lease duration.
+    /// Updates the active session ID and lease duration under a single lock acquisition.
     fn update_session_info(&mut self, lease_timeout_ms: u64, session_id: SessionId) {
-        let prev_timeout = self.lease_timeout;
-        self.session_id = Some(session_id);
-        self.lease_timeout = Duration::from_millis(lease_timeout_ms);
+        let (prev_timeout, sid_val) = {
+            let mut inner = self.inner.lock().unwrap();
+            let prev_timeout = inner.lease_timeout;
+            inner.session_id = Some(session_id);
+            inner.lease_timeout = Duration::from_millis(lease_timeout_ms);
+            (prev_timeout, session_id.as_u64())
+        };
+
         debug!(
             target: "session",
-            session_id = session_id.as_u64(),
+            session_id = sid_val,
             prev_lease_timeout_ms = prev_timeout.as_millis() as u64,
             new_lease_timeout_ms = lease_timeout_ms,
             "updated session info"
         );
     }
 
-    /// Updates `self.state` and broadcasts the new state to watchers.
+    /// Updates `state` under a single lock acquisition and broadcasts the change on `state_tx`.
     fn set_state(&mut self, next: SessionState) {
-        let prev = self.state;
-        self.state = next;
+        let (prev, sid_val) = {
+            let mut inner = self.inner.lock().unwrap();
+            let prev = inner.state;
+            inner.state = next;
+            let sid_val = inner.session_id.map(|s| s.as_u64());
+            (prev, sid_val)
+        };
+
         debug!(
             target: "session",
-            session_id = ?self.session_id.map(|s| s.as_u64()),
+            session_id = ?sid_val,
             from = ?prev,
             to = ?next,
             "session state changed"
@@ -321,11 +335,31 @@ impl SessionManager {
         if let Err(err) = self.state_tx.send(next) {
             warn!(
                 target: "session",
-                session_id = ?self.session_id.map(|s| s.as_u64()),
+                session_id = ?sid_val,
                 state = ?next,
                 error = %err,
                 "failed to broadcast session state update"
             );
         }
+    }
+
+    /// Returns the active session ID if a session has been established.
+    pub fn session_id(&self) -> Option<SessionId> {
+        self.inner.lock().unwrap().session_id
+    }
+
+    /// Returns the active session ID as a raw `u64`, if set.
+    fn session_id_u64(&self) -> Option<u64> {
+        self.session_id().map(|s| s.as_u64())
+    }
+
+    /// Returns the current session state.
+    pub fn state(&self) -> SessionState {
+        self.inner.lock().unwrap().state
+    }
+
+    /// Returns the current lease timeout duration.
+    fn lease_timeout(&self) -> Duration {
+        self.inner.lock().unwrap().lease_timeout
     }
 }

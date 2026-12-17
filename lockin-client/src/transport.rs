@@ -8,11 +8,13 @@ use std::{
 
 use anyhow::Result;
 use lockin_proto::message::{Envelope, LockinRequest, LockinResponse, Message, MessageId};
-use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Duration;
 use tracing::{debug, error, info, instrument, warn};
 
+use crate::error::TransportError;
+
+//Map of on-flight messages whose response we are waiting for
 type PendingMap = Arc<Mutex<HashMap<MessageId, oneshot::Sender<Envelope>>>>;
 
 #[derive(Clone)]
@@ -22,21 +24,6 @@ pub struct TransportManager {
     next_id: Arc<AtomicU64>,
     max_leader_retries: u64,
     server_switch_tx: mpsc::Sender<()>,
-}
-
-#[derive(Error, Debug)]
-pub enum TransportError {
-    #[error("request timed out")]
-    Timeout,
-
-    #[error("recieved invalid response type")]
-    InvalidResponseType,
-
-    #[error("Disconnected")]
-    Disconnected,
-
-    #[error("Not leader")]
-    NotLeader { leader_hint: Option<String> },
 }
 
 /// Removes an unfinished request entry from `PendingMap` when dropped unless disarmed.

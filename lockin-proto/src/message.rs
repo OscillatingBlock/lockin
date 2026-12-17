@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::error::{NamespaceError, SessionStoreError};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Envelope {
     pub msg: Message,
@@ -31,10 +33,32 @@ pub enum LockinRequest {
     Session(SessionRequest),
 }
 
+/// Strongly typed wrapper around a server-assigned session identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionId(u64);
+
+impl SessionId {
+    /// Creates a `SessionId` from a raw `u64`.
+    pub fn from(id: u64) -> Self {
+        Self(id)
+    }
+
+    /// Returns the underlying `u64` identifier.
+    pub fn as_u64(&self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum NamespaceRequest {
-    Write(NamespaceWriteRequest),
-    Read(NamespaceReadRequest),
+    Write {
+        req: NamespaceWriteRequest,
+        id: SessionId,
+    },
+    Read {
+        req: NamespaceReadRequest,
+        id: SessionId,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,7 +90,14 @@ pub enum LockinResponse {
     Namespace(NamespaceResponse),
     NotLeader { leader_hint: Option<String> },
     Session(SessionResponse),
-    Error { code: ErrorCode, message: String },
+    Error(LockinServerError),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum LockinServerError {
+    NamespaceError(NamespaceError),
+    SessionError(SessionStoreError),
+    Internal(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -98,13 +129,8 @@ pub enum NamespaceResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ErrorCode {
-    NotFound,
-    NotFile,
-    NotDirectory,
-    CasMismatch,
-    TooLarge,
-    InvalidPath,
-    CannotDeleteRoot,
+    NamespaceError,
+    SessionError,
     Internal,
 }
 

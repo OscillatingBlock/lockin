@@ -20,6 +20,7 @@ async fn main() -> anyhow::Result<()> {
 
     info!("client connected; waiting for Ctrl+C");
     tokio::signal::ctrl_c().await?;
+
     let _ = state_watcher;
     Ok(())
 }

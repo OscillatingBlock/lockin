@@ -2,7 +2,9 @@ use crate::{
     node::{Metadata, NodeId},
     session::SessionId,
 };
+use lockin_proto::error::{NamespaceError, SessionStoreError};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 ///Command represnets write requests for namespace sent by client ,
 ///which leader will replicate on other lokcin nodes
@@ -45,4 +47,13 @@ pub enum CommandResponse {
     DeleteOK,
     CreateSessionOk { session_id: SessionId },
     ExpireSessionOk,
+}
+
+#[derive(Error, Debug, Serialize, Deserialize)]
+pub enum CommandError {
+    #[error("namespace error type")]
+    NamespaceErrorType(NamespaceError),
+
+    #[error("session store error type")]
+    SessionErrorType(SessionStoreError),
 }

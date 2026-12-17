@@ -1,3 +1,4 @@
+use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
 use lockin_proto::codec::Codec;
 use lockin_proto::message::Envelope;
@@ -63,7 +64,7 @@ impl NetManager {
                             return Ok(s);
                         },
                         Err(e) => {
-                            warn!(
+                            debug!(
                                 target: "client_net",
                                 %addr,
                                 attempt,
@@ -71,6 +72,7 @@ impl NetManager {
                                 error = %e,
                                 "failed to connect to server, retrying"
                             );
+                            tokio::time::sleep(Duration::from_millis(200)).await;
                             retries += 1;
                             continue;
                         },
@@ -136,32 +138,32 @@ impl NetManager {
 
             tokio::select! {
                 reason = self.handle_conn(framed, &addr) => {
-                        info!(
-                target: "client_net",
-                %addr,
-                ?reason,
-                "connection loop ended; cycling to next address"
-            );
+                    info!(
+                        target: "client_net",
+                        %addr,
+                        ?reason,
+                        "connection loop ended; cycling to next address"
+                    );
                 },
                 switched = server_switch_rx.recv() => {
-                match switched {
-                    Some(()) => {
-                        info!(
-                            target: "client_net",
-                            %addr,
-                            "server switch signaled; closing connection to try next server"
-                        );
+                    match switched {
+                        Some(()) => {
+                            info!(
+                                target: "client_net",
+                                %addr,
+                                "server switch signaled; closing connection to try next server"
+                            );
+                        }
+                        None => {
+                            debug!(
+                                target: "client_net",
+                                "server_switch_rx closed; continuing connection loop normally"
+                            );
+                            // Prevent tight-loop spinning if sender was dropped:
+                            // let handle_conn run without switch preemption.
+                            std::future::pending::<()>().await;
+                        }
                     }
-                    None => {
-                        debug!(
-                            target: "client_net",
-                            "server_switch_rx closed; continuing connection loop normally"
-                        );
-                        // Prevent tight-loop spinning if sender was dropped:
-                        // park on pending() or let handle_conn run without switch preemption.
-                        std::future::pending::<()>().await;
-                    }
-                }
                 },
             }
         }
@@ -174,18 +176,9 @@ impl NetManager {
 
         loop {
             tokio::select! {
-                out = self.from_client.recv() => match out {
-                    None => {
-                        info!(target: "client_net", %addr, reason = ?ConnEnd::ClientGone, "from_client channel closed");
-                        return ConnEnd::ClientGone;
-                    }
-                    Some(env) => {
-                        debug!(target: "client_net", %addr, "sending outbound frame to server");
-                        println!("received message from client");
-                        if let Err(e) = sink.send(env).await {
-                            warn!(target: "client_net", %addr, error = %e, reason = ?ConnEnd::SocketClosed, "failed to send frame over socket");
-                            return ConnEnd::SocketClosed;
-                        }
+                out = self.from_client.recv() => {
+                    if let Err(e) = handle_from_client(out, addr, &mut sink).await {
+                        return e;
                     }
                 },
                 inb = stream.next() => match inb {
@@ -208,4 +201,26 @@ impl NetManager {
             }
         }
     }
+}
+
+async fn handle_from_client(
+    out: Option<Envelope>,
+    addr: &str,
+    sink: &mut SplitSink<Framed<TcpStream, Codec>, Envelope>,
+) -> Result<(), ConnEnd> {
+    match out {
+        None => {
+            info!(target: "client_net", %addr, reason = ?ConnEnd::ClientGone, "from_client channel closed");
+            return Err(ConnEnd::ClientGone);
+        }
+        Some(env) => {
+            debug!(target: "client_net", %addr, "sending outbound frame to server");
+            println!("received message from client");
+            if let Err(e) = sink.send(env).await {
+                warn!(target: "client_net", %addr, error = %e, reason = ?ConnEnd::SocketClosed, "failed to send frame over socket");
+                return Err(ConnEnd::SocketClosed);
+            }
+        }
+    }
+    Ok(())
 }

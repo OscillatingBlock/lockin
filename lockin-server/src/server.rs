@@ -2,11 +2,15 @@ use anyhow::Context;
 use async_trait::async_trait;
 use bytes::Bytes;
 use lockin_core::{
-    command::CommandResponse, node::NodeId, session::SessionId, state_machine::LockinStateMachine,
+    command::{CommandError, CommandResponse},
+    node::NodeId,
+    session::SessionId,
+    state_machine::LockinStateMachine,
 };
 use lockin_proto::message::{
-    Envelope, ErrorCode, LockinRequest, LockinResponse, Message, MessageId, NamespaceReadRequest,
-    NamespaceRequest, NamespaceResponse, NamespaceWriteRequest, SessionRequest, SessionResponse,
+    Envelope, LockinRequest, LockinResponse, LockinServerError, Message, MessageId,
+    NamespaceReadRequest, NamespaceRequest, NamespaceResponse, NamespaceWriteRequest,
+    SessionRequest, SessionResponse,
 };
 use mini_raft::server::RaftNode;
 use std::{
@@ -88,12 +92,12 @@ impl LockinServer {
 
         match request {
             LockinRequest::Namespace(ns_req) => match ns_req {
-                NamespaceRequest::Write(write_req) => self
-                    .write_namespace(id, write_req.clone(), msg_id.clone())
+                NamespaceRequest::Write { req, id } => self
+                    .write_namespace(id.as_u64(), req.clone(), msg_id.clone())
                     .await
                     .context("failed to handle namespace write request"),
-                NamespaceRequest::Read(ns_read_req) => self
-                    .read_namespace(id, ns_read_req.clone(), msg_id.clone())
+                NamespaceRequest::Read { req, id } => self
+                    .read_namespace(id.as_u64(), req.clone(), msg_id.clone())
                     .await
                     .context("failed to handle namespace read request"),
             },
@@ -127,10 +131,21 @@ impl LockinServer {
         let msg = match ns_response {
             Ok(response) => Message::Response(LockinResponse::Namespace(response)),
             Err(e) => match self.raft_node.is_leader() {
-                true => Message::Response(LockinResponse::Error {
-                    code: ErrorCode::Internal,
-                    message: e.to_string(),
-                }),
+                true => match e.downcast::<CommandError>() {
+                    Ok(cmd_err) => match cmd_err {
+                        CommandError::NamespaceErrorType(ns_err) => Message::Response(
+                            LockinResponse::Error(LockinServerError::NamespaceError(ns_err)),
+                        ),
+                        CommandError::SessionErrorType(_sess_err) => {
+                            Message::Response(LockinResponse::Error(LockinServerError::Internal(
+                                String::from("invalid response type recieved"),
+                            )))
+                        }
+                    },
+                    Err(e) => Message::Response(LockinResponse::Error(
+                        LockinServerError::Internal(format!("internal server error {e}")),
+                    )),
+                },
                 false => Message::Response(LockinResponse::NotLeader { leader_hint: None }),
             },
         };
@@ -180,10 +195,21 @@ impl LockinServer {
         let response_result = self.try_namespace_read(read_req).await;
         let msg = match response_result {
             Ok(response) => Message::Response(LockinResponse::Namespace(response)),
-            Err(e) => Message::Response(LockinResponse::Error {
-                code: ErrorCode::Internal,
-                message: e.to_string(),
-            }),
+            Err(e) => match e.downcast::<CommandError>() {
+                Ok(cmd_err) => match cmd_err {
+                    CommandError::NamespaceErrorType(ns_err) => Message::Response(
+                        LockinResponse::Error(LockinServerError::NamespaceError(ns_err)),
+                    ),
+                    CommandError::SessionErrorType(_sess_err) => {
+                        Message::Response(LockinResponse::Error(LockinServerError::Internal(
+                            String::from("invalid response type recieved"),
+                        )))
+                    }
+                },
+                Err(e) => Message::Response(LockinResponse::Error(LockinServerError::Internal(
+                    format!("internal server error {e}"),
+                ))),
+            },
         };
         self.to_net
             .send(ServerToNet {
@@ -214,10 +240,21 @@ impl LockinServer {
         let msg = match self.try_create_session().await {
             Ok(sess_res) => Message::Response(LockinResponse::Session(sess_res)),
             Err(e) => match self.raft_node.is_leader() {
-                true => Message::Response(LockinResponse::Error {
-                    code: ErrorCode::Internal,
-                    message: e.to_string(),
-                }),
+                true => match e.downcast::<CommandError>() {
+                    Ok(cmd_err) => match cmd_err {
+                        CommandError::NamespaceErrorType(_ns_err) => {
+                            Message::Response(LockinResponse::Error(LockinServerError::Internal(
+                                String::from("invalid response type recieved"),
+                            )))
+                        }
+                        CommandError::SessionErrorType(sess_err) => Message::Response(
+                            LockinResponse::Error(LockinServerError::SessionError(sess_err)),
+                        ),
+                    },
+                    Err(e) => Message::Response(LockinResponse::Error(
+                        LockinServerError::Internal(format!("internal server error {e}")),
+                    )),
+                },
                 false => Message::Response(LockinResponse::NotLeader { leader_hint: None }),
             },
         };
@@ -269,12 +306,11 @@ impl LockinServer {
             Ok(msg) => Message::Response(LockinResponse::Session(msg)),
             Err(e) => {
                 if self.raft_node.is_leader() {
-                    Message::Response(LockinResponse::NotLeader { leader_hint: None })
+                    Message::Response(LockinResponse::Error(LockinServerError::Internal(
+                        e.to_string(),
+                    )))
                 } else {
-                    Message::Response(LockinResponse::Error {
-                        code: ErrorCode::Internal,
-                        message: e.to_string(),
-                    })
+                    Message::Response(LockinResponse::NotLeader { leader_hint: None })
                 }
             }
         };
@@ -358,12 +394,11 @@ impl LockinServer {
             Ok(msg) => Message::Response(LockinResponse::Session(msg)),
             Err(e) => {
                 if self.raft_node.is_leader() {
-                    Message::Response(LockinResponse::NotLeader { leader_hint: None })
+                    Message::Response(LockinResponse::Error(LockinServerError::Internal(
+                        e.to_string(),
+                    )))
                 } else {
-                    Message::Response(LockinResponse::Error {
-                        code: ErrorCode::Internal,
-                        message: e.to_string(),
-                    })
+                    Message::Response(LockinResponse::NotLeader { leader_hint: None })
                 }
             }
         };

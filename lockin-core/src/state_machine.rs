@@ -4,7 +4,7 @@ use mini_raft::state_machine::StateMachine;
 use std::sync::Mutex;
 
 use crate::{
-    command::Command,
+    command::{Command, CommandError},
     node::{Metadata, NodeId},
     session::{SessionId, SessionStore},
     tree::Namespace,
@@ -49,18 +49,17 @@ impl StateMachine for LockinStateMachine {
 
         let response = match decoded_cmd {
             Command::NamespaceCommandType(ns_cmd) => {
-                self.namespace
-                    .lock()
-                    .unwrap()
-                    .apply(ns_cmd)
-                    .context("failed to apply namespace command")?
+                match self.namespace.lock().unwrap().apply(ns_cmd) {
+                    Ok(cmd_response) => Ok(cmd_response),
+                    Err(ns_err) => Err(CommandError::NamespaceErrorType(ns_err)),
+                }
             }
-            Command::SessionStoreCommandType(sess_cmd) => self
-                .session_store
-                .lock()
-                .unwrap()
-                .apply(sess_cmd)
-                .context("failed to apply session store command")?,
+            Command::SessionStoreCommandType(sess_cmd) => {
+                match self.session_store.lock().unwrap().apply(sess_cmd) {
+                    Ok(cmd_response) => Ok(cmd_response),
+                    Err(sess_err) => Err(CommandError::SessionErrorType(sess_err)),
+                }
+            }
         };
 
         let out = bincode_next::serde::encode_to_vec(&response, config)?;
