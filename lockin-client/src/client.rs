@@ -1,21 +1,19 @@
-use std::sync::Arc;
-
+use crate::{
+    config::LockinClientConfig,
+    error::{ClientError, ProtocolError, ServerError, SessionError},
+    net::NetManager,
+    session::{SessionManager, SessionState},
+    transport::{Dispatcher, TransportManager},
+};
 use bytes::Bytes;
 use lockin_proto::message::{
     Envelope, LockinRequest, LockinResponse, LockinServerError, NamespaceReadRequest,
     NamespaceRequest, NamespaceResponse, NamespaceWriteRequest, SessionId,
 };
+use std::sync::Arc;
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
-};
-
-use crate::{
-    config::LockinClientConfig,
-    error::{ClientError, ProtocolError, ServerError},
-    net::NetManager,
-    session::{SessionManager, SessionState},
-    transport::{Dispatcher, TransportManager},
 };
 
 pub struct LockinClient {
@@ -25,6 +23,7 @@ pub struct LockinClient {
     server_switch_rx: Option<mpsc::Receiver<()>>,
     config: LockinClientConfig,
     session_manager: Option<Arc<SessionManager>>,
+    session_state_watcher: Option<watch::Receiver<SessionState>>,
     handles: JoinHandles,
 }
 
@@ -62,6 +61,7 @@ impl LockinClient {
             },
             server_switch_rx: Some(server_switch_rx),
             session_manager: None,
+            session_state_watcher: None,
             config: config,
         }
     }
@@ -93,6 +93,7 @@ impl LockinClient {
         let session_handle = tokio::spawn(async move { session_manager.keepalive_session().await });
 
         self.handles.session_handle = Some(session_handle);
+        self.session_state_watcher = Some(watch_rx.clone());
 
         Ok(watch_rx)
     }
@@ -100,9 +101,10 @@ impl LockinClient {
 
 impl LockinClient {
     async fn call_namespace(
-        &self,
+        &mut self,
         req: NamespaceRequest,
     ) -> Result<NamespaceResponse, ClientError> {
+        self.ensure_usable().await?;
         let response = match self
             .transport_manager
             .call(LockinRequest::Namespace(req))
@@ -129,7 +131,7 @@ impl LockinClient {
         }
     }
 
-    async fn open(&self, path: &str, create: bool) -> Result<Handle, ClientError> {
+    pub async fn open(&mut self, path: &str, create: bool) -> Result<Handle, ClientError> {
         let sid = self.session_id()?;
         let req = NamespaceRequest::Write {
             req: NamespaceWriteRequest::Open {
@@ -151,7 +153,7 @@ impl LockinClient {
         Ok(Handle { id, instance })
     }
 
-    async fn mkdir(&self, path: &str) -> Result<Handle, ClientError> {
+    pub async fn mkdir(&mut self, path: &str) -> Result<Handle, ClientError> {
         let sid = self.session_id()?;
         let req = NamespaceRequest::Write {
             req: NamespaceWriteRequest::Mkdir {
@@ -172,7 +174,7 @@ impl LockinClient {
         Ok(Handle { id, instance })
     }
 
-    async fn get_contents(&self, id: u64) -> Result<Content, ClientError> {
+    pub async fn get_contents(&mut self, id: u64) -> Result<Content, ClientError> {
         let sid = self.session_id()?;
         let req = NamespaceRequest::Read {
             req: NamespaceReadRequest::GetContents { id },
@@ -196,8 +198,8 @@ impl LockinClient {
         })
     }
 
-    async fn set_contents(
-        &self,
+    pub async fn set_contents(
+        &mut self,
         data: Bytes,
         expected_gen: u64,
         id: u64,
@@ -226,7 +228,7 @@ impl LockinClient {
         })
     }
 
-    async fn delete(&self, id: u64) -> Result<(), ClientError> {
+    pub async fn delete(&mut self, id: u64) -> Result<(), ClientError> {
         let sid = self.session_id()?;
         let req = NamespaceRequest::Write {
             req: NamespaceWriteRequest::Delete { id: id },
@@ -240,12 +242,39 @@ impl LockinClient {
         Ok(())
     }
 
-    fn session_id(&self) -> Result<SessionId, ClientError> {
+    pub fn session_id(&self) -> Result<SessionId, ClientError> {
         let session_mgr = self
             .session_manager
             .as_ref()
             .ok_or(ClientError::CreateFailed)?;
         session_mgr.session_id().ok_or(ClientError::CreateFailed)
+    }
+
+    async fn ensure_usable(&mut self) -> Result<(), ClientError> {
+        let Some(session_state) = &mut self.session_state_watcher else {
+            return Err(ClientError::SessionNotUsable);
+        };
+
+        loop {
+            let current_state = *session_state.borrow();
+            match current_state {
+                SessionState::Safe => return Ok(()),
+                SessionState::Jeopardy | SessionState::Connecting => {
+                    session_state
+                        .wait_for(|s| {
+                            !matches!(s, SessionState::Jeopardy | SessionState::Connecting)
+                        })
+                        .await
+                        .map_err(|_| ClientError::Session(SessionError::Closed))?;
+                }
+                SessionState::Expired => {
+                    return Err(ClientError::Session(SessionError::SessionExpired));
+                }
+                SessionState::Closed => {
+                    return Err(ClientError::Session(SessionError::Closed));
+                }
+            }
+        }
     }
 }
 
@@ -264,3 +293,6 @@ pub struct SetContentsOk {
     content_gen: u64,
     instance: u64,
 }
+
+#[cfg(test)]
+mod tests;

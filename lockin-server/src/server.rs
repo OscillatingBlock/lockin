@@ -171,7 +171,7 @@ impl LockinServer {
 
         match self.raft_node.propose(cmd_bytes.into()).await {
             Ok(slice) => {
-                let (cmd_resp, _): (CommandResponse, usize) =
+                let (cmd_resp, _): (Result<CommandResponse, CommandError>, usize) =
                     bincode_next::serde::decode_from_slice(
                         &slice,
                         bincode_next::config::standard(),
@@ -277,13 +277,14 @@ impl LockinServer {
 
         match self.raft_node.propose(Bytes::from(cmd_bytes)).await {
             Ok(slice) => {
-                let (cmd_resp, _): (CommandResponse, usize) =
+                let (cmd_resp, _): (Result<CommandResponse, CommandError>, usize) =
                     bincode_next::serde::decode_from_slice(
                         &slice,
                         bincode_next::config::standard(),
                     )
                     .context("failed to decode CommandResponse from raft")?;
 
+                let cmd_resp = cmd_resp?;
                 let CommandResponse::CreateSessionOk { session_id } = &cmd_resp else {
                     anyhow::bail!("exptected CreateSessionOK, failed to create session")
                 };
@@ -369,12 +370,13 @@ impl LockinServer {
 
         match self.raft_node.propose(Bytes::from(cmd_bytes)).await {
             Ok(slice) => {
-                let (cmd_resp, _): (CommandResponse, usize) =
+                let (cmd_resp, _): (Result<CommandResponse, CommandError>, usize) =
                     bincode_next::serde::decode_from_slice(
                         &slice,
                         bincode_next::config::standard(),
                     )
                     .context("failed to decode CommandResponse from raft")?;
+                let cmd_resp = cmd_resp?;
                 session_expire_ok_from_response(cmd_resp)
             }
             Err(e) => Err(e),

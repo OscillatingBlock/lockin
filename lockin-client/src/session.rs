@@ -332,15 +332,12 @@ impl SessionManager {
             "session state changed"
         );
 
-        if let Err(err) = self.state_tx.send(next) {
-            warn!(
-                target: "session",
-                session_id = ?sid_val,
-                state = ?next,
-                error = %err,
-                "failed to broadcast session state update"
-            );
-        }
+        // `send_replace` instead of `send`: `send` fails and does NOT store the value when
+        // there are no receivers. That is exactly the situation during session creation:
+        // the only receiver made in `new` is dropped immediately, and the client's receiver
+        // is only created by `subscribe()` after the state has been set to Safe. With
+        // `send`, `subscribe()` would hand out a receiver that still says Connecting.
+        self.state_tx.send_replace(next);
     }
 
     /// Returns the active session ID if a session has been established.

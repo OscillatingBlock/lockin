@@ -1,5 +1,7 @@
 use bytes::Bytes;
-use lockin_core::command::{Command, CommandResponse, NamespaceCommand, SessionStoreCommand};
+use lockin_core::command::{
+    Command, CommandError, CommandResponse, NamespaceCommand, SessionStoreCommand,
+};
 use lockin_core::node::{Metadata, NodeId};
 use lockin_core::session::SessionId;
 use lockin_proto::message::{NamespaceResponse, NamespaceWriteRequest, SessionResponse};
@@ -34,7 +36,13 @@ pub fn command_expire_session(session_id: SessionId) -> Command {
 }
 
 /// Raft apply result → namespace client response.
-pub fn namespace_response_from_command(r: CommandResponse) -> anyhow::Result<NamespaceResponse> {
+pub fn namespace_response_from_command(
+    r: Result<CommandResponse, CommandError>,
+) -> anyhow::Result<NamespaceResponse> {
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => anyhow::bail!("failure during replication: {e}"),
+    };
     match r {
         CommandResponse::OpenOk { node_id, metadata } => Ok(NamespaceResponse::OpenOk {
             id: node_id.as_u64(),

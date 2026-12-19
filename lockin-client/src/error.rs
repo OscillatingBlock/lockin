@@ -7,6 +7,8 @@ pub enum ClientError {
     CreateFailed,
     #[error("create cancelled")]
     CreateCancelled,
+    #[error("invalid session state")]
+    SessionNotUsable,
 
     #[error("session error")]
     Session(SessionError),
